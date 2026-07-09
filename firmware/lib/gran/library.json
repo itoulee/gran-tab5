@@ -1,0 +1,9 @@
+{
+  "name": "gran",
+  "version": "1.0.0",
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src",
+    "flags": ["-Iinclude"]
+  }
+}

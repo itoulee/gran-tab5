@@ -1,264 +1,496 @@
 /**
- * Tab5 FM-1 Emulator — on-device firmware
- * ESP32-P4 + M5Unified/M5GFX + shared FM engine + ES8388 via M5.Speaker
+ * Tab5 Granular Synth v1
+ *
+ * Stability patterns from FM v2.3:
+ *  - Engine after M5.begin + PSRAM
+ *  - Triple-buffer audio; bounded speaker wait
+ *  - Short timed mutexes; silence if lock busy
+ *  - NVS saves current patch only
+ *  - Partial UI redraw; WDT fed
+ *  - 4 voices default on device
  */
 #include <M5Unified.h>
 #include <M5GFX.h>
+#include <Preferences.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+#include <esp_task_wdt.h>
 
-#include "fm1/engine.hpp"
+#include "gran/engine.hpp"
+#include "gran/buffers.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
 namespace {
 
-fm1::Engine g_engine;
+inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
-enum class UiMode : uint8_t { Home, Patch, Op, Alg, Fx, Arp, Seq };
+gran::Engine* g_eng = nullptr;
+SemaphoreHandle_t g_mtx = nullptr;
+Preferences g_prefs;
+
+enum class UiMode : uint8_t { Home, Grain, Env, Buf, Fx, Bank };
 UiMode g_mode = UiMode::Home;
+UiMode g_drawn_mode = UiMode(255);
 
-bool g_piano_down[fm1::kPianoKeys]{};
-int g_touch_piano[10]; // tracking id -> key, -1 free
-bool g_need_redraw = true;
+bool g_piano_down[gran::kPianoKeys]{};
+bool g_piano_drawn[gran::kPianoKeys]{};
+bool g_layout_ok = false;
+bool g_need_full = true;
+bool g_need_info = true;
+bool g_need_center = true;
+uint8_t g_knob_dirty = 0x7F;
 
-// Audio stream callback style: feed speaker with rendered blocks
-static constexpr int kStreamFrames = 256;
-int16_t g_pcm[kStreamFrames * 2];
-float g_fbuf[kStreamFrames * 2];
+char g_status[40] = "boot";
+char g_info_cache[160]{};
+
+static constexpr int kFrames = 64;
+static constexpr int kChan = 0;
+static constexpr int kMaxVoicesDevice = 4;
+int16_t g_pcm[3][kFrames * 2];
+float g_fbuf[kFrames * 2];
+int g_pcm_idx = 0;
+volatile bool g_audio_ok = false;
+volatile uint32_t g_audio_blocks = 0;
+volatile uint32_t g_audio_drop = 0;
+
+int g_W = 1280, g_H = 720;
+int g_padY = 0, g_pianoY = 0, g_pianoH = 120;
+int g_knobX = 0, g_centerW = 0;
+
+int g_drag_knob = -1;
+int g_drag_y = 0;
 
 bool is_black(int semi) {
   int n = semi % 12;
   return n == 1 || n == 3 || n == 6 || n == 8 || n == 10;
 }
 
-const char* mode_label(UiMode m) {
-  switch (m) {
-    case UiMode::Home: return "HOME";
-    case UiMode::Patch: return "PATCH";
-    case UiMode::Op: return "OP";
-    case UiMode::Alg: return "ALG";
-    case UiMode::Fx: return "FX";
-    case UiMode::Arp: return "ARP";
-    case UiMode::Seq: return "SEQ";
-  }
-  return "?";
+bool lock(TickType_t t = pdMS_TO_TICKS(8)) {
+  if (!g_mtx || !g_eng) return false;
+  return xSemaphoreTake(g_mtx, t) == pdTRUE;
+}
+void unlock() {
+  if (g_mtx) xSemaphoreGive(g_mtx);
 }
 
-void feed_audio() {
-  // Keep speaker buffer full
-  while (M5.Speaker.isPlaying() && M5.Speaker.isEnabled()) {
-    // non-blocking: only push if room — M5.Speaker.playRaw queues
-    break;
-  }
-  g_engine.render(g_fbuf, kStreamFrames);
-  for (int i = 0; i < kStreamFrames * 2; ++i) {
-    float s = g_fbuf[i];
-    if (s > 1.0f) s = 1.0f;
-    if (s < -1.0f) s = -1.0f;
-    g_pcm[i] = int16_t(s * 30000.0f);
-  }
-  // playRaw: data, length samples (not frames), rate, stereo, ...
-  M5.Speaker.playRaw(g_pcm, kStreamFrames * 2, fm1::kSampleRate, true, 1, 0);
+void layout_metrics() {
+  g_W = M5.Display.width();
+  g_H = M5.Display.height();
+  g_padY = g_H / 2 + 40;
+  g_pianoY = g_H - 130;
+  g_pianoH = 120;
+  g_knobX = g_W * 3 / 5 + 10;
+  g_centerW = g_W * 3 / 5;
 }
 
-void note_key(int key_index, bool on) {
-  if (key_index < 0 || key_index >= fm1::kPianoKeys) return;
-  int note = fm1::kBaseMidiNote + g_engine.octave() * 12 + key_index;
-  if (on) g_engine.note_on(note, 0.9f);
-  else g_engine.note_off(note);
+void note_key(int ki, bool on) {
+  if (!g_eng || ki < 0 || ki >= gran::kPianoKeys) return;
+  if (!lock(pdMS_TO_TICKS(15))) return;
+  int note = gran::kBaseMidiNote + g_eng->octave() * 12 + ki;
+  if (on) g_eng->note_on(note, 0.9f);
+  else g_eng->note_off(note);
+  unlock();
 }
 
-void draw_ui() {
+void audio_task(void*) {
+  g_audio_ok = true;
+  esp_task_wdt_add(nullptr);
+
+  for (;;) {
+    esp_task_wdt_reset();
+
+    if (!g_eng) {
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
+
+    int wait = 0;
+    while (M5.Speaker.isPlaying(kChan) >= 2 && wait < 40) {
+      vTaskDelay(1);
+      ++wait;
+    }
+    if (wait >= 40) {
+      ++g_audio_drop;
+      vTaskDelay(1);
+      continue;
+    }
+
+    int bi = g_pcm_idx;
+    g_pcm_idx = (g_pcm_idx + 1) % 3;
+    int16_t* pcm = g_pcm[bi];
+
+    if (lock(pdMS_TO_TICKS(4))) {
+      g_eng->render(g_fbuf, kFrames);
+      unlock();
+      for (int i = 0; i < kFrames * 2; ++i) {
+        float s = g_fbuf[i];
+        if (!std::isfinite(s)) s = 0.f;
+        if (s > 1.f) s = 1.f;
+        if (s < -1.f) s = -1.f;
+        pcm[i] = int16_t(s * 24000.f);
+      }
+    } else {
+      std::memset(pcm, 0, sizeof(int16_t) * kFrames * 2);
+      ++g_audio_drop;
+    }
+
+    if (!M5.Speaker.playRaw(pcm, kFrames * 2, gran::kSampleRate, true, 1, kChan, false)) {
+      ++g_audio_drop;
+      vTaskDelay(1);
+    }
+    ++g_audio_blocks;
+  }
+}
+
+void paint_info() {
   auto& d = M5.Display;
-  const int W = d.width();
-  const int H = d.height();
-
-  d.startWrite();
-  d.fillScreen(TFT_BLACK);
-
-  // Mode bar
-  const char* modes[] = {"HOME", "PATCH", "OP", "ALG", "FX", "ARP", "SEQ"};
-  int mw = W / 7;
-  for (int i = 0; i < 7; ++i) {
-    bool on = (int(g_mode) == i);
-    d.fillRoundRect(i * mw + 2, 4, mw - 4, 40, 6, on ? d.color565(40, 120, 200) : d.color565(40, 42, 55));
-    d.setTextDatum(middle_center);
-    d.setTextColor(TFT_WHITE);
-    d.drawString(modes[i], i * mw + mw / 2, 24);
+  int oct = 0, pr = 0, vox = 0, grn = 0, buf = 0;
+  char name[16] = "-";
+  if (lock(pdMS_TO_TICKS(5))) {
+    oct = g_eng->octave();
+    pr = g_eng->active_preset();
+    vox = g_eng->active_voice_count();
+    grn = g_eng->active_grain_count();
+    buf = g_eng->patch().grain.buffer_id;
+    std::memcpy(name, g_eng->patch().name, 15);
+    name[15] = 0;
+    unlock();
   }
-
-  // Info strip
+  char info[160];
+  snprintf(info, sizeof(info), "OCT%+d P%02d %s %s v%d g%d drop%lu %s", oct, pr, name,
+           gran::buffer_name(buf), vox, grn, (unsigned long)g_audio_drop, g_status);
+  if (!g_need_info && std::strcmp(info, g_info_cache) == 0) return;
+  std::strncpy(g_info_cache, info, sizeof(g_info_cache) - 1);
+  d.fillRect(0, 40, g_W, 22, TFT_BLACK);
   d.setTextDatum(top_left);
   d.setTextColor(d.color565(200, 200, 210));
-  char info[96];
-  snprintf(info, sizeof(info), "OCT%+d  BPM%.0f  ALG%d  P%03d %s", g_engine.octave(),
-           g_engine.transport().bpm, g_engine.patch().algorithm, g_engine.active_preset(),
-           g_engine.patch().name);
-  d.drawString(info, 12, 52);
+  d.drawString(info, 6, 42);
+  g_need_info = false;
+}
 
-  // Center panel
-  d.fillRoundRect(8, 76, W * 3 / 5, H / 2 - 40, 8, d.color565(28, 30, 40));
-  d.setTextColor(TFT_WHITE);
-  char line[128];
-  switch (g_mode) {
-    case UiMode::Home:
-      snprintf(line, sizeof(line), "Tab5 FM-1  voices:%d  peak:%.2f", g_engine.active_voice_count(),
-               g_engine.last_peak());
-      break;
-    case UiMode::Patch:
-      snprintf(line, sizeof(line), "Preset %03d  %s", g_engine.active_preset(), g_engine.patch().name);
-      break;
-    case UiMode::Op:
-      snprintf(line, sizeof(line), "OP%d  ratio:%.2f lvl:%.2f", g_engine.selected_operator() + 1,
-               g_engine.patch().ops[g_engine.selected_operator()].ratio,
-               g_engine.patch().ops[g_engine.selected_operator()].level);
-      break;
-    case UiMode::Alg:
-      snprintf(line, sizeof(line), "Algorithm %d/32  fb:%.2f", g_engine.patch().algorithm,
-               g_engine.patch().feedback);
-      break;
-    case UiMode::Fx:
-      snprintf(line, sizeof(line), "Filt Dist Cho Ph Dly Rev");
-      break;
-    case UiMode::Arp:
-      snprintf(line, sizeof(line), "Arp %s mode:%d rate:%.1f", g_engine.arp().enabled ? "ON" : "OFF",
-               int(g_engine.arp().mode), g_engine.arp().rate_hz);
-      break;
-    case UiMode::Seq:
-      snprintf(line, sizeof(line), "Seq %s pat:%d step:%d",
-               g_engine.transport().seq_playing ? "PLAY" : "STOP", g_engine.transport().pattern,
-               g_engine.transport().step);
-      break;
-  }
-  d.drawString(line, 24, 96);
-
-  // Algorithm grid (small)
-  if (g_mode == UiMode::Alg || g_mode == UiMode::Home) {
-    for (int a = 0; a < 32; ++a) {
-      int col = a % 8, row = a / 8;
-      int x = 24 + col * 70;
-      int y = 130 + row * 42;
-      bool on = g_engine.patch().algorithm == a + 1;
-      d.fillRoundRect(x, y, 60, 34, 4, on ? d.color565(60, 160, 100) : d.color565(45, 48, 62));
-      char t[4];
-      snprintf(t, sizeof(t), "%d", a + 1);
-      d.setTextDatum(middle_center);
-      d.drawString(t, x + 30, y + 17);
-    }
-  }
-
-  // Knobs (right)
-  int kx = W * 3 / 5 + 20;
-  for (int k = 0; k < 7; ++k) {
-    int y = 76 + k * 48;
-    d.fillRoundRect(kx, y, W - kx - 12, 42, 6, d.color565(36, 38, 50));
-    d.setTextDatum(middle_left);
-    d.setTextColor(TFT_WHITE);
-    char lab[32];
-    float val = 0.0f;
-    auto& p = g_engine.patch();
-    int op = g_engine.selected_operator();
-    switch (k) {
-      case 0: val = p.master_level; snprintf(lab, sizeof(lab), "Level %.2f", val); break;
-      case 1: val = p.feedback; snprintf(lab, sizeof(lab), "Fb %.2f", val); break;
-      case 2: val = p.ops[op].ratio; snprintf(lab, sizeof(lab), "Ratio %.2f", val); break;
-      case 3: val = p.ops[op].level; snprintf(lab, sizeof(lab), "OP lvl %.2f", val); break;
-      case 4: val = p.fx.cutoff; snprintf(lab, sizeof(lab), "Cut %.2f", val); break;
-      case 5: val = p.fx.reverb_mix; snprintf(lab, sizeof(lab), "Rev %.2f", val); break;
-      default: val = g_engine.transport().bpm / 240.0f; snprintf(lab, sizeof(lab), "BPM %.0f", g_engine.transport().bpm); break;
-    }
-    d.drawString(lab, kx + 10, y + 21);
-    int barw = int((W - kx - 40) * std::min(1.0f, val > 2.0f ? val / 32.0f : val));
-    d.fillRect(kx + 10, y + 32, std::max(2, barw), 4, d.color565(90, 160, 255));
-  }
-
-  // Function pads
-  const char* pads[] = {"ARP", "SEQ", "REC", "PLAY", "HOLD", "POLY",
-                        "WRITE", "INIT", "OP-", "OP+", "OCT-", "OCT+"};
-  int padY = H / 2 + 50;
-  int pw = W / 6;
-  for (int i = 0; i < 12; ++i) {
-    int x = (i % 6) * pw + 4;
-    int y = padY + (i / 6) * 48;
-    d.fillRoundRect(x, y, pw - 8, 42, 6, d.color565(50, 52, 68));
+void paint_modes() {
+  auto& d = M5.Display;
+  const char* modes[] = {"HOME", "GRAIN", "ENV", "BUF", "FX", "BANK"};
+  int mw = g_W / 6;
+  for (int i = 0; i < 6; ++i) {
+    bool on = int(g_mode) == i;
+    d.fillRoundRect(i * mw + 2, 4, mw - 4, 32, 4, on ? d.color565(40, 120, 200) : d.color565(40, 42, 55));
     d.setTextDatum(middle_center);
     d.setTextColor(TFT_WHITE);
-    d.drawString(pads[i], x + (pw - 8) / 2, y + 21);
+    d.drawString(modes[i], i * mw + mw / 2, 20);
+  }
+}
+
+void paint_pads() {
+  auto& d = M5.Display;
+  const char* pads[] = {"INIT", "SAVE", "POLY", "PREV", "NEXT", "BUF-",
+                        "BUF+", "OCT-", "OCT+", "PANIC", "MONO", "LOAD"};
+  int pw = g_W / 6;
+  for (int i = 0; i < 12; ++i) {
+    int x = (i % 6) * pw + 4;
+    int y = g_padY + (i / 6) * 40;
+    d.fillRoundRect(x, y, pw - 8, 34, 4, d.color565(50, 52, 68));
+    d.setTextDatum(middle_center);
+    d.setTextColor(TFT_WHITE);
+    d.drawString(pads[i], x + (pw - 8) / 2, y + 17);
+  }
+}
+
+float get_knob_val(int k) {
+  if (!g_eng) return 0.f;
+  auto& p = g_eng->patch();
+  auto log_pitch = [](float pitch) {
+    return (std::log2(std::max(0.25f, pitch)) + 2.f) / 4.f;
+  };
+  switch (g_mode) {
+    case UiMode::Home:
+      switch (k) {
+        case 0: return p.master_level;
+        case 1: return p.grain.density / 80.f;
+        case 2: return (p.grain.grain_size_ms - 5.f) / 195.f;
+        case 3: return p.grain.position;
+        case 4: return log_pitch(p.grain.pitch);
+        case 5: return p.fx.cutoff;
+        case 6: return p.fx.reverb_mix;
+      }
+      break;
+    case UiMode::Grain:
+      switch (k) {
+        case 0: return p.grain.position;
+        case 1: return (p.grain.grain_size_ms - 5.f) / 195.f;
+        case 2: return p.grain.density / 80.f;
+        case 3: return p.grain.spray;
+        case 4: return log_pitch(p.grain.pitch);
+        case 5: return p.grain.pitch_spray;
+        case 6: return p.grain.reverse;
+      }
+      break;
+    case UiMode::Env:
+      switch (k) {
+        case 0: return clampf(p.env.attack / 1.5f, 0.f, 1.f);
+        case 1: return clampf(p.env.decay / 1.5f, 0.f, 1.f);
+        case 2: return p.env.sustain;
+        case 3: return clampf(p.env.release / 2.f, 0.f, 1.f);
+        case 4: return p.master_level;
+        case 5: return p.grain.pan_spread;
+        case 6: return 0.f;
+      }
+      break;
+    case UiMode::Buf:
+      switch (k) {
+        case 0: return float(p.grain.buffer_id) / float(gran::kNumBuffers - 1);
+        case 1: return p.grain.position;
+        case 2: return (p.grain.grain_size_ms - 5.f) / 195.f;
+        case 3: return p.grain.density / 80.f;
+        default: return 0.f;
+      }
+      break;
+    case UiMode::Fx:
+      switch (k) {
+        case 0: return p.fx.cutoff;
+        case 1: return p.fx.resonance;
+        case 2: return p.fx.drive;
+        case 3: return p.fx.delay_time / 0.4f;
+        case 4: return p.fx.delay_mix;
+        case 5: return p.fx.reverb_size;
+        case 6: return p.fx.reverb_mix;
+      }
+      break;
+    case UiMode::Bank:
+      if (k == 0) return float(g_eng->active_preset()) / float(gran::kNumPresets - 1);
+      return 0.f;
+  }
+  return 0.f;
+}
+
+void paint_knob(int k) {
+  auto& d = M5.Display;
+  const char* labels_home[] = {"Level", "Dens", "Size", "Pos", "Pitch", "Cut", "Rev"};
+  const char* labels_grain[] = {"Pos", "Size", "Dens", "Spray", "Pitch", "PSpr", "Rev%"};
+  const char* labels_env[] = {"Atk", "Dec", "Sus", "Rel", "Level", "Pan", "-"};
+  const char* labels_buf[] = {"Buf", "Pos", "Size", "Dens", "-", "-", "-"};
+  const char* labels_fx[] = {"Cut", "Res", "Drive", "DlyT", "DlyM", "RvSz", "RvMx"};
+  const char* labels_bank[] = {"Slot", "-", "-", "-", "-", "-", "-"};
+  const char** lab = labels_home;
+  switch (g_mode) {
+    case UiMode::Grain: lab = labels_grain; break;
+    case UiMode::Env: lab = labels_env; break;
+    case UiMode::Buf: lab = labels_buf; break;
+    case UiMode::Fx: lab = labels_fx; break;
+    case UiMode::Bank: lab = labels_bank; break;
+    default: break;
   }
 
-  // Piano
-  int pianoY = H - 160;
-  int pianoH = 150;
+  float val = 0.f;
+  if (lock(pdMS_TO_TICKS(5))) {
+    val = get_knob_val(k);
+    unlock();
+  }
+  int y = 64 + k * 38;
+  int kw = g_W - g_knobX - 8;
+  d.fillRoundRect(g_knobX, y, kw, 34, 4, d.color565(36, 38, 50));
+  d.setTextDatum(middle_left);
+  d.setTextColor(TFT_WHITE);
+  d.drawString(lab[k], g_knobX + 6, y + 10);
+  int barw = int((kw - 14) * clampf(val, 0.f, 1.f));
+  d.fillRect(g_knobX + 6, y + 22, std::max(2, barw), 5, d.color565(90, 160, 255));
+}
+
+void paint_piano_all() {
+  auto& d = M5.Display;
+  d.fillRect(0, g_pianoY, g_W, g_H - g_pianoY, TFT_BLACK);
+
   int white_count = 0;
-  for (int i = 0; i < fm1::kPianoKeys; ++i)
-    if (!is_black(i)) white_count++;
-  int ww = (W - 16) / std::max(1, white_count);
+  for (int j = 0; j < gran::kPianoKeys; ++j)
+    if (!is_black(j)) white_count++;
+  int ww = (g_W - 16) / std::max(1, white_count);
+  if (ww < 4) ww = 4;
+
   int wi = 0;
-  for (int i = 0; i < fm1::kPianoKeys; ++i) {
+  for (int i = 0; i < gran::kPianoKeys; ++i) {
     if (is_black(i)) continue;
     int x = 8 + wi * ww;
-    uint16_t col = g_piano_down[i] ? d.color565(180, 200, 255) : d.color565(235, 235, 240);
-    d.fillRect(x, pianoY, ww - 2, pianoH, col);
-    d.drawRect(x, pianoY, ww - 2, pianoH, TFT_DARKGREY);
+    uint16_t col = g_piano_down[i] ? d.color565(160, 190, 255) : d.color565(240, 240, 245);
+    d.fillRect(x, g_pianoY, ww - 2, g_pianoH, col);
+    d.drawRect(x, g_pianoY, ww - 2, g_pianoH, d.color565(90, 90, 100));
     wi++;
   }
-  for (int i = 0; i < fm1::kPianoKeys; ++i) {
+  for (int i = 0; i < gran::kPianoKeys; ++i) {
     if (!is_black(i)) continue;
     int left_whites = 0;
     for (int j = 0; j < i; ++j)
       if (!is_black(j)) left_whites++;
     int x = 8 + left_whites * ww - ww / 3;
-    int bw = ww * 2 / 3;
-    int bh = pianoH * 3 / 5;
-    uint16_t col = g_piano_down[i] ? d.color565(100, 140, 220) : d.color565(25, 25, 30);
-    d.fillRect(x, pianoY, bw, bh, col);
+    int bw = (ww * 2) / 3;
+    int bh = (g_pianoH * 3) / 5;
+    if (bw < 4) bw = 4;
+    uint16_t col = g_piano_down[i] ? d.color565(90, 130, 210) : d.color565(20, 20, 28);
+    d.fillRect(x, g_pianoY, bw, bh, col);
+  }
+  for (int i = 0; i < gran::kPianoKeys; ++i) g_piano_drawn[i] = g_piano_down[i];
+}
+
+void paint_center() {
+  auto& d = M5.Display;
+  d.fillRoundRect(8, 64, g_centerW - 4, g_H / 2 - 40, 6, d.color565(28, 30, 40));
+  d.setTextDatum(top_left);
+  d.setTextColor(TFT_WHITE);
+
+  int pr = 0, buf = 0;
+  char name[16] = "Init";
+  float dens = 0, size = 0, pos = 0;
+  if (lock(pdMS_TO_TICKS(8))) {
+    pr = g_eng->active_preset();
+    buf = g_eng->patch().grain.buffer_id;
+    dens = g_eng->patch().grain.density;
+    size = g_eng->patch().grain.grain_size_ms;
+    pos = g_eng->patch().grain.position;
+    std::memcpy(name, g_eng->patch().name, 15);
+    name[15] = 0;
+    unlock();
   }
 
+  char line[96];
+  switch (g_mode) {
+    case UiMode::Grain:
+      snprintf(line, sizeof(line), "GRAIN dens:%.0f size:%.0fms pos:%.2f", dens, size, pos);
+      break;
+    case UiMode::Env:
+      snprintf(line, sizeof(line), "ENV cloud ADSR + level/pan");
+      break;
+    case UiMode::Buf:
+      snprintf(line, sizeof(line), "BUF %d %s  (BUF+/- or knob)", buf, gran::buffer_name(buf));
+      break;
+    case UiMode::Fx:
+      snprintf(line, sizeof(line), "FX filter / drive / delay / reverb");
+      break;
+    case UiMode::Bank:
+      snprintf(line, sizeof(line), "BANK P%02d %s  SAVE=NVS  tap L/R preset", pr, name);
+      break;
+    default:
+      snprintf(line, sizeof(line), "Granular — play piano  P%02d %s", pr, name);
+      break;
+  }
+  d.drawString(line, 24, 100);
+  d.setTextColor(d.color565(150, 150, 160));
+  d.drawString("v1 gran · 4 voices · built-in buffers", 24, 140);
+
+  // simple waveform strip
+  const float* wave = nullptr;
+  int wlen = 0;
+  float pos_m = 0.f;
+  if (lock(pdMS_TO_TICKS(5))) {
+    wave = g_eng->bank().buffer(g_eng->patch().grain.buffer_id);
+    wlen = g_eng->bank().length;
+    pos_m = g_eng->patch().grain.position;
+    unlock();
+  }
+  if (wave && wlen > 1) {
+    int x0 = 24, y0 = 190, ww = g_centerW - 60, hh = 70;
+    d.drawRect(x0, y0, ww, hh, d.color565(60, 60, 80));
+    int mid = y0 + hh / 2;
+    for (int x = 0; x < ww; x += 2) {
+      int si = int(float(x) / float(ww) * float(wlen - 1));
+      int y = mid - int(wave[si] * (hh / 2 - 2));
+      d.drawPixel(x0 + x, y, d.color565(100, 180, 255));
+    }
+    int px = x0 + int(pos_m * ww);
+    d.drawFastVLine(px, y0, hh, d.color565(255, 120, 80));
+  }
+
+  g_need_center = false;
+  g_drawn_mode = g_mode;
+}
+
+void paint_full() {
+  auto& d = M5.Display;
+  layout_metrics();
+  d.startWrite();
+  d.fillScreen(TFT_BLACK);
+  paint_modes();
+  g_need_info = true;
+  g_info_cache[0] = 0;
+  paint_info();
+  paint_center();
+  g_knob_dirty = 0x7F;
+  for (int k = 0; k < 7; ++k) paint_knob(k);
+  g_knob_dirty = 0;
+  paint_pads();
+  paint_piano_all();
   d.endWrite();
-  g_need_redraw = false;
+  g_layout_ok = true;
+  g_need_full = false;
+}
+
+bool piano_dirty() {
+  for (int i = 0; i < gran::kPianoKeys; ++i)
+    if (g_piano_down[i] != g_piano_drawn[i]) return true;
+  return false;
+}
+
+bool any_key_held() {
+  for (int i = 0; i < gran::kPianoKeys; ++i)
+    if (g_piano_down[i]) return true;
+  return false;
+}
+
+void ui_tick() {
+  if (g_need_full || !g_layout_ok || g_mode != g_drawn_mode) {
+    paint_full();
+    return;
+  }
+
+  auto& d = M5.Display;
+  if (piano_dirty()) {
+    d.startWrite();
+    paint_piano_all();
+    d.endWrite();
+    return;
+  }
+  if (any_key_held()) return;
+
+  d.startWrite();
+  if (g_need_info) paint_info();
+  if (g_need_center) paint_center();
+  if (g_knob_dirty) {
+    for (int k = 0; k < 7; ++k)
+      if (g_knob_dirty & (1u << k)) paint_knob(k);
+    g_knob_dirty = 0;
+  }
+  d.endWrite();
 }
 
 int hit_mode(int x, int y) {
-  if (y > 48) return -1;
-  int mw = M5.Display.width() / 7;
-  return x / mw;
+  if (y > 38) return -1;
+  return x / (g_W / 6);
 }
-
 int hit_pad(int x, int y) {
-  int H = M5.Display.height();
-  int W = M5.Display.width();
-  int padY = H / 2 + 50;
-  if (y < padY || y > padY + 96) return -1;
-  int pw = W / 6;
-  int col = x / pw;
-  int row = (y - padY) / 48;
+  if (y < g_padY || y > g_padY + 80) return -1;
+  int pw = g_W / 6;
+  int col = x / pw, row = (y - g_padY) / 40;
   if (col < 0 || col > 5 || row < 0 || row > 1) return -1;
   return row * 6 + col;
 }
-
 int hit_piano(int x, int y) {
-  int W = M5.Display.width();
-  int H = M5.Display.height();
-  int pianoY = H - 160;
-  int pianoH = 150;
-  if (y < pianoY || y > pianoY + pianoH) return -1;
-  int white_count = 0;
-  for (int i = 0; i < fm1::kPianoKeys; ++i)
-    if (!is_black(i)) white_count++;
-  int ww = (W - 16) / std::max(1, white_count);
-
-  for (int i = 0; i < fm1::kPianoKeys; ++i) {
+  if (y < g_pianoY || y > g_pianoY + g_pianoH) return -1;
+  int wc = 0;
+  for (int i = 0; i < gran::kPianoKeys; ++i)
+    if (!is_black(i)) wc++;
+  int ww = (g_W - 16) / std::max(1, wc);
+  for (int i = 0; i < gran::kPianoKeys; ++i) {
     if (!is_black(i)) continue;
-    int left_whites = 0;
+    int lw = 0;
     for (int j = 0; j < i; ++j)
-      if (!is_black(j)) left_whites++;
-    int bx = 8 + left_whites * ww - ww / 3;
-    int bw = ww * 2 / 3;
-    int bh = pianoH * 3 / 5;
-    if (x >= bx && x < bx + bw && y >= pianoY && y < pianoY + bh) return i;
+      if (!is_black(j)) lw++;
+    int bx = 8 + lw * ww - ww / 3;
+    if (x >= bx && x < bx + ww * 2 / 3 && y < g_pianoY + g_pianoH * 3 / 5) return i;
   }
   int wi = 0;
-  for (int i = 0; i < fm1::kPianoKeys; ++i) {
+  for (int i = 0; i < gran::kPianoKeys; ++i) {
     if (is_black(i)) continue;
     int wx = 8 + wi * ww;
     if (x >= wx && x < wx + ww - 2) return i;
@@ -266,77 +498,265 @@ int hit_piano(int x, int y) {
   }
   return -1;
 }
-
-int hit_alg(int x, int y) {
-  if (g_mode != UiMode::Alg && g_mode != UiMode::Home) return -1;
-  for (int a = 0; a < 32; ++a) {
-    int col = a % 8, row = a / 8;
-    int ax = 24 + col * 70;
-    int ay = 130 + row * 42;
-    if (x >= ax && x < ax + 60 && y >= ay && y < ay + 34) return a + 1;
+int hit_knob(int x, int y) {
+  if (x < g_knobX) return -1;
+  for (int k = 0; k < 7; ++k) {
+    int ky = 64 + k * 38;
+    if (y >= ky && y < ky + 34) return k;
   }
   return -1;
 }
 
-int hit_knob(int x, int y) {
-  int W = M5.Display.width();
-  int kx = W * 3 / 5 + 20;
-  if (x < kx) return -1;
-  for (int k = 0; k < 7; ++k) {
-    int ky = 76 + k * 48;
-    if (y >= ky && y < ky + 42) return k;
+void nvs_save_patch() {
+  if (!g_eng) return;
+  gran::Patch p;
+  int preset = 0;
+  if (lock(pdMS_TO_TICKS(30))) {
+    preset = g_eng->active_preset();
+    g_eng->save_preset(preset);
+    p = g_eng->patch();
+    unlock();
+  } else {
+    snprintf(g_status, sizeof(g_status), "save fail");
+    g_need_info = true;
+    return;
   }
-  return -1;
+  g_prefs.begin("gran", false);
+  g_prefs.putBytes("patch", &p, sizeof(p));
+  g_prefs.putInt("preset", preset);
+  g_prefs.end();
+  snprintf(g_status, sizeof(g_status), "saved P%02d", preset);
+  g_need_info = true;
+}
+
+void nvs_load_patch() {
+  if (!g_eng) return;
+  g_prefs.begin("gran", true);
+  size_t len = g_prefs.getBytesLength("patch");
+  int preset = g_prefs.getInt("preset", 1);
+  if (len == sizeof(gran::Patch)) {
+    gran::Patch p;
+    g_prefs.getBytes("patch", &p, sizeof(p));
+    if (lock(pdMS_TO_TICKS(30))) {
+      g_eng->set_patch(p);
+      if (preset >= 0 && preset < gran::kNumPresets) g_eng->save_preset(preset);
+      unlock();
+    }
+    snprintf(g_status, sizeof(g_status), "loaded");
+  }
+  g_prefs.end();
+  g_need_info = true;
+  g_need_center = true;
+  g_knob_dirty = 0x7F;
 }
 
 void handle_pad(int index) {
+  if (!g_eng) return;
   switch (index) {
-    case 0: g_engine.arp().enabled = !g_engine.arp().enabled; break;
-    case 1: g_mode = UiMode::Seq; break;
-    case 2: g_engine.transport().seq_recording = !g_engine.transport().seq_recording; break;
-    case 3: g_engine.transport().seq_playing = !g_engine.transport().seq_playing; break;
-    case 4: g_engine.arp().hold = !g_engine.arp().hold; break;
+    case 0: // INIT
+      if (lock()) {
+        g_eng->all_notes_off();
+        g_eng->init_patch();
+        unlock();
+      }
+      snprintf(g_status, sizeof(g_status), "init");
+      g_need_info = true;
+      g_need_center = true;
+      g_knob_dirty = 0x7F;
+      break;
+    case 1: nvs_save_patch(); break;
+    case 2:
+      if (lock()) {
+        g_eng->set_play_mode(gran::PlayMode::Poly);
+        unlock();
+      }
+      snprintf(g_status, sizeof(g_status), "POLY");
+      g_need_info = true;
+      break;
+    case 3:
+      if (lock()) {
+        g_eng->load_preset((g_eng->active_preset() + gran::kNumPresets - 1) % gran::kNumPresets);
+        unlock();
+      }
+      g_need_info = true;
+      g_need_center = true;
+      g_knob_dirty = 0x7F;
+      break;
+    case 4:
+      if (lock()) {
+        g_eng->load_preset((g_eng->active_preset() + 1) % gran::kNumPresets);
+        unlock();
+      }
+      g_need_info = true;
+      g_need_center = true;
+      g_knob_dirty = 0x7F;
+      break;
     case 5:
-      g_engine.set_play_mode(g_engine.play_mode() == fm1::PlayMode::Poly ? fm1::PlayMode::Mono
-                                                                          : fm1::PlayMode::Poly);
+      if (lock()) {
+        auto& id = g_eng->patch().grain.buffer_id;
+        id = uint8_t((id + gran::kNumBuffers - 1) % gran::kNumBuffers);
+        unlock();
+      }
+      g_need_center = true;
+      g_need_info = true;
       break;
-    case 6: g_engine.save_preset(g_engine.active_preset()); break;
-    case 7: {
-      fm1::Patch p;
-      fm1::init_default_patch(p);
-      g_engine.set_patch(p);
+    case 6:
+      if (lock()) {
+        auto& id = g_eng->patch().grain.buffer_id;
+        id = uint8_t((id + 1) % gran::kNumBuffers);
+        unlock();
+      }
+      g_need_center = true;
+      g_need_info = true;
       break;
-    }
-    case 8: g_engine.select_operator(g_engine.selected_operator() - 1); break;
-    case 9: g_engine.select_operator(g_engine.selected_operator() + 1); break;
-    case 10: g_engine.octave_down(); break;
-    case 11: g_engine.octave_up(); break;
+    case 7:
+      if (lock()) {
+        g_eng->octave_down();
+        unlock();
+      }
+      g_need_info = true;
+      break;
+    case 8:
+      if (lock()) {
+        g_eng->octave_up();
+        unlock();
+      }
+      g_need_info = true;
+      break;
+    case 9:
+      if (lock()) {
+        g_eng->all_notes_off();
+        unlock();
+      }
+      snprintf(g_status, sizeof(g_status), "PANIC");
+      g_need_info = true;
+      break;
+    case 10:
+      if (lock()) {
+        g_eng->set_play_mode(gran::PlayMode::Mono);
+        unlock();
+      }
+      snprintf(g_status, sizeof(g_status), "MONO");
+      g_need_info = true;
+      break;
+    case 11:
+      if (lock()) {
+        g_eng->load_preset(g_eng->active_preset());
+        unlock();
+      }
+      snprintf(g_status, sizeof(g_status), "reload");
+      g_need_info = true;
+      g_need_center = true;
+      g_knob_dirty = 0x7F;
+      break;
   }
-  g_need_redraw = true;
 }
 
 void nudge_knob(int k, float dy) {
-  auto& p = g_engine.patch();
-  int op = g_engine.selected_operator();
-  float d = -dy * 0.01f;
-  switch (k) {
-    case 0: p.master_level = std::max(0.0f, std::min(1.0f, p.master_level + d)); break;
-    case 1: p.feedback = std::max(0.0f, std::min(1.0f, p.feedback + d)); break;
-    case 2: p.ops[op].ratio = std::max(0.25f, std::min(32.0f, p.ops[op].ratio + d * 4.0f)); break;
-    case 3: p.ops[op].level = std::max(0.0f, std::min(1.0f, p.ops[op].level + d)); break;
-    case 4: p.fx.cutoff = std::max(0.0f, std::min(1.0f, p.fx.cutoff + d)); break;
-    case 5: p.fx.reverb_mix = std::max(0.0f, std::min(1.0f, p.fx.reverb_mix + d)); break;
-    case 6: g_engine.transport().bpm = std::max(40.0f, std::min(240.0f, g_engine.transport().bpm + d * 40.0f)); break;
-  }
-  g_need_redraw = true;
-}
+  if (!g_eng || k < 0 || k > 6) return;
+  float d = -dy * 0.012f;
+  if (!lock(pdMS_TO_TICKS(10))) return;
+  auto& p = g_eng->patch();
+  auto adj_pitch = [&](float dd) {
+    float lp = (std::log2(std::max(0.25f, p.grain.pitch)) + 2.f) / 4.f;
+    lp = clampf(lp + dd, 0.f, 1.f);
+    p.grain.pitch = std::pow(2.f, lp * 4.f - 2.f);
+  };
 
-int g_drag_knob = -1;
-int g_drag_y = 0;
+  switch (g_mode) {
+    case UiMode::Home:
+      switch (k) {
+        case 0: p.master_level = clampf(p.master_level + d, 0.f, 1.f); break;
+        case 1: p.grain.density = clampf(p.grain.density + d * 40.f, 0.5f, 80.f); break;
+        case 2: p.grain.grain_size_ms = clampf(p.grain.grain_size_ms + d * 80.f, 5.f, 200.f); break;
+        case 3: p.grain.position = clampf(p.grain.position + d, 0.f, 1.f); break;
+        case 4: adj_pitch(d); break;
+        case 5: p.fx.cutoff = clampf(p.fx.cutoff + d, 0.f, 1.f); break;
+        case 6:
+          p.fx.reverb_mix = clampf(p.fx.reverb_mix + d, 0.f, 1.f);
+          p.fx.reverb_on = p.fx.reverb_mix > 0.01f;
+          break;
+      }
+      break;
+    case UiMode::Grain:
+      switch (k) {
+        case 0: p.grain.position = clampf(p.grain.position + d, 0.f, 1.f); break;
+        case 1: p.grain.grain_size_ms = clampf(p.grain.grain_size_ms + d * 80.f, 5.f, 200.f); break;
+        case 2: p.grain.density = clampf(p.grain.density + d * 40.f, 0.5f, 80.f); break;
+        case 3: p.grain.spray = clampf(p.grain.spray + d, 0.f, 1.f); break;
+        case 4: adj_pitch(d); break;
+        case 5: p.grain.pitch_spray = clampf(p.grain.pitch_spray + d, 0.f, 1.f); break;
+        case 6: p.grain.reverse = clampf(p.grain.reverse + d, 0.f, 1.f); break;
+      }
+      break;
+    case UiMode::Env:
+      switch (k) {
+        case 0: p.env.attack = clampf(p.env.attack + d * 0.5f, 0.001f, 1.5f); break;
+        case 1: p.env.decay = clampf(p.env.decay + d * 0.5f, 0.001f, 1.5f); break;
+        case 2: p.env.sustain = clampf(p.env.sustain + d, 0.f, 1.f); break;
+        case 3: p.env.release = clampf(p.env.release + d * 0.6f, 0.01f, 2.f); break;
+        case 4: p.master_level = clampf(p.master_level + d, 0.f, 1.f); break;
+        case 5: p.grain.pan_spread = clampf(p.grain.pan_spread + d, 0.f, 1.f); break;
+      }
+      break;
+    case UiMode::Buf:
+      switch (k) {
+        case 0: {
+          int id = int(p.grain.buffer_id + (d > 0 ? 1 : (d < 0 ? -1 : 0)));
+          if (std::fabs(d) > 0.02f) {
+            if (id < 0) id = gran::kNumBuffers - 1;
+            if (id >= gran::kNumBuffers) id = 0;
+            p.grain.buffer_id = uint8_t(id);
+          }
+          break;
+        }
+        case 1: p.grain.position = clampf(p.grain.position + d, 0.f, 1.f); break;
+        case 2: p.grain.grain_size_ms = clampf(p.grain.grain_size_ms + d * 80.f, 5.f, 200.f); break;
+        case 3: p.grain.density = clampf(p.grain.density + d * 40.f, 0.5f, 80.f); break;
+      }
+      break;
+    case UiMode::Fx:
+      switch (k) {
+        case 0: p.fx.cutoff = clampf(p.fx.cutoff + d, 0.f, 1.f); p.fx.filter_on = true; break;
+        case 1: p.fx.resonance = clampf(p.fx.resonance + d, 0.f, 1.f); break;
+        case 2:
+          p.fx.drive = clampf(p.fx.drive + d, 0.f, 1.f);
+          p.fx.drive_on = p.fx.drive > 0.02f;
+          break;
+        case 3:
+          p.fx.delay_time = clampf(p.fx.delay_time + d * 0.2f, 0.01f, 0.4f);
+          p.fx.delay_on = true;
+          break;
+        case 4:
+          p.fx.delay_mix = clampf(p.fx.delay_mix + d, 0.f, 1.f);
+          p.fx.delay_on = p.fx.delay_mix > 0.01f;
+          break;
+        case 5: p.fx.reverb_size = clampf(p.fx.reverb_size + d, 0.f, 1.f); break;
+        case 6:
+          p.fx.reverb_mix = clampf(p.fx.reverb_mix + d, 0.f, 1.f);
+          p.fx.reverb_on = p.fx.reverb_mix > 0.01f;
+          break;
+      }
+      break;
+    case UiMode::Bank:
+      if (k == 0 && std::fabs(d) > 0.03f) {
+        int pr = g_eng->active_preset() + (d > 0 ? 1 : -1);
+        if (pr < 0) pr = gran::kNumPresets - 1;
+        if (pr >= gran::kNumPresets) pr = 0;
+        g_eng->load_preset(pr);
+        g_need_center = true;
+        g_need_info = true;
+      }
+      break;
+  }
+  unlock();
+  g_knob_dirty |= (1u << k);
+}
 
 void handle_touch() {
   auto count = M5.Touch.getCount();
-  bool seen_piano[fm1::kPianoKeys]{};
+  if (count > 5) count = 5;
+  bool seen[gran::kPianoKeys]{};
 
   for (int i = 0; i < count; ++i) {
     auto t = M5.Touch.getDetail(i);
@@ -344,20 +764,16 @@ void handle_touch() {
 
     if (t.wasPressed()) {
       int m = hit_mode(t.x, t.y);
-      if (m >= 0 && m < 7) {
-        g_mode = UiMode(m);
-        g_need_redraw = true;
+      if (m >= 0 && m < 6) {
+        if (UiMode(m) != g_mode) {
+          g_mode = UiMode(m);
+          g_need_full = true;
+        }
         continue;
       }
       int pad = hit_pad(t.x, t.y);
       if (pad >= 0) {
         handle_pad(pad);
-        continue;
-      }
-      int alg = hit_alg(t.x, t.y);
-      if (alg > 0) {
-        g_engine.set_algorithm(alg);
-        g_need_redraw = true;
         continue;
       }
       int kn = hit_knob(t.x, t.y);
@@ -366,41 +782,46 @@ void handle_touch() {
         g_drag_y = t.y;
         continue;
       }
-      if (g_mode == UiMode::Patch) {
-        // tap left/right half of panel to change preset
-        if (t.y > 76 && t.y < M5.Display.height() / 2) {
-          if (t.x < M5.Display.width() / 2)
-            g_engine.load_preset((g_engine.active_preset() + fm1::kNumPresets - 1) % fm1::kNumPresets);
+      if (g_mode == UiMode::Bank && t.y > 64 && t.y < g_H / 2) {
+        if (lock()) {
+          if (t.x < g_W / 2)
+            g_eng->load_preset((g_eng->active_preset() + gran::kNumPresets - 1) % gran::kNumPresets);
           else
-            g_engine.load_preset((g_engine.active_preset() + 1) % fm1::kNumPresets);
-          g_need_redraw = true;
+            g_eng->load_preset((g_eng->active_preset() + 1) % gran::kNumPresets);
+          unlock();
         }
+        g_need_info = true;
+        g_need_center = true;
+        g_knob_dirty = 0x7F;
+        continue;
       }
     }
 
-    if (g_drag_knob >= 0 && t.isPressed()) {
-      nudge_knob(g_drag_knob, float(t.y - g_drag_y));
-      g_drag_y = t.y;
+    if (g_drag_knob >= 0 && (t.isPressed() || t.isHolding())) {
+      int dy = t.y - g_drag_y;
+      if (dy != 0) {
+        nudge_knob(g_drag_knob, float(dy));
+        g_drag_y = t.y;
+      }
+      continue;
     }
 
     int pk = hit_piano(t.x, t.y);
     if (pk >= 0) {
-      seen_piano[pk] = true;
+      seen[pk] = true;
       if (!g_piano_down[pk]) {
         g_piano_down[pk] = true;
         note_key(pk, true);
-        g_need_redraw = true;
       }
     }
   }
 
   if (count == 0) g_drag_knob = -1;
 
-  for (int i = 0; i < fm1::kPianoKeys; ++i) {
-    if (g_piano_down[i] && !seen_piano[i]) {
+  for (int i = 0; i < gran::kPianoKeys; ++i) {
+    if (g_piano_down[i] && !seen[i]) {
       g_piano_down[i] = false;
       note_key(i, false);
-      g_need_redraw = true;
     }
   }
 }
@@ -410,41 +831,36 @@ void handle_touch() {
 void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
-
-  M5.Display.setRotation(1); // landscape if needed
   M5.Display.setBrightness(180);
-  M5.Display.setFont(&fonts::Font2);
+  M5.Display.setRotation(1);
+  M5.Display.fillScreen(TFT_BLACK);
+  M5.Display.setTextSize(1);
+  M5.Display.drawString("Granular boot...", 20, 20);
 
-  g_engine.set_sample_rate(fm1::kSampleRate);
-  g_engine.set_max_voices(fm1::kDefaultVoices);
-  g_engine.load_preset(0);
-
-  // Speaker / ES8388 via M5Unified
   M5.Speaker.begin();
   M5.Speaker.setVolume(128);
-  M5.Speaker.setChannelVolume(0, 200);
 
-  for (int i = 0; i < 10; ++i) g_touch_piano[i] = -1;
+  g_mtx = xSemaphoreCreateMutex();
+  g_eng = new gran::Engine();
+  if (g_eng) {
+    g_eng->set_max_voices(kMaxVoicesDevice);
+    g_eng->set_sample_rate(gran::kSampleRate);
+    g_eng->load_preset(1);
+  }
 
-  draw_ui();
-  Serial.println("Tab5 FM-1 ready");
+  nvs_load_patch();
+
+  xTaskCreatePinnedToCore(audio_task, "audio", 8192, nullptr, 5, nullptr, 1);
+
+  layout_metrics();
+  g_need_full = true;
+  snprintf(g_status, sizeof(g_status), "ready");
 }
 
 void loop() {
+  esp_task_wdt_reset();
   M5.update();
   handle_touch();
-  feed_audio();
-
-  static uint32_t last_draw = 0;
-  uint32_t now = millis();
-  if (g_need_redraw || (now - last_draw > 200)) {
-    // full redraw is heavy; throttle
-    if (g_need_redraw || (now - last_draw > 500)) {
-      draw_ui();
-      last_draw = now;
-    }
-  }
-
-  // yield lightly
-  delay(1);
+  ui_tick();
+  vTaskDelay(pdMS_TO_TICKS(8));
 }
