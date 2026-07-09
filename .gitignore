@@ -1,0 +1,19 @@
+# Build
+desktop/build/
+firmware/.pio/
+cmake-build-*/
+*.o
+*.obj
+*.exe
+*.a
+*.lib
+.vs/
+.vscode/.browse.c_cpp.db*
+.idea/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Audio vendor already committed intentionally; ignore local caches
+*.user
